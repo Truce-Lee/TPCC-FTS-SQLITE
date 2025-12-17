@@ -275,7 +275,18 @@ if __name__ == '__main__':
                          help='Print out the default configuration file for the system and exit')
     aparser.add_argument('--debug', action='store_true',
                          help='Enable debug log messages')
+    aparser.add_argument('--seed', type=int, default=12345,
+                    help='Random seed for deterministic transaction selection/parameters')
+    aparser.add_argument('--txn-count', type=int, default=0,
+                    help='Execute exactly N transactions (overrides --duration if > 0)')
     args = vars(aparser.parse_args())
+    import random
+    random.seed(args.get('seed', 12345))
+    try:
+        import numpy as np
+        np.random.seed(args.get('seed', 12345))
+    except Exception:
+        pass
 
     if args['debug']:
         logging.getLogger().setLevel(logging.DEBUG)
@@ -344,7 +355,11 @@ if __name__ == '__main__':
         if args['clients'] == 1:
             e = executor.Executor(driver, scaleParameters, stop_on_error=args['stop_on_error'], sameWH=args['samewh'])
             driver.executeStart()
-            results = e.execute(args['duration'])
+            if args.get('txn_count', 0) and args['txn_count'] > 0:
+                results = e.execute(txn_count=args['txn_count'])
+            else:
+                results = e.execute(duration=args['duration'])
+
             driver.executeFinish()
         else:
             results = startExecution(driverClass, scaleParameters, args, config)

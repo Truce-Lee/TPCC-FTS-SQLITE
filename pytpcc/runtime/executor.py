@@ -51,20 +51,46 @@ class Executor:
         self.same_wh = sameWH
     ## DEF
 
-    def execute(self, duration):
+    def execute(self, duration=None, txn_count=None):
+        """
+        Run benchmark.
+        - If txn_count is provided (>0): execute exactly txn_count transactions (deterministic length).
+        - Else: execute for `duration` seconds (legacy behavior).
+        """
         global_result = results.Results()
         assert global_result, "Failed to return a Results object"
-        logging.debug("Executing benchmark for %d seconds" % duration)
+
+        if txn_count is not None and txn_count > 0:
+            logging.debug("Executing benchmark for %d transactions" % txn_count)
+        else:
+            assert duration is not None and duration > 0, "duration must be > 0 when txn_count is not set"
+            logging.debug("Executing benchmark for %d seconds" % duration)
+
         start = global_result.startBenchmark()
         debug = logging.getLogger().isEnabledFor(logging.DEBUG)
+
         # Batch Results
         batch_result = results.Results()
         start_batch = batch_result.startBenchmark()
-        while (time.time() - start) <= duration:
+
+        i = 0
+        while True:
+            # stopping condition
+            if txn_count is not None and txn_count > 0:
+                if i >= txn_count:
+                    break
+            else:
+                if (time.time() - start) > duration:
+                    break
+
             txn, params = self.doOne()
+
             global_txn_id = global_result.startTransaction(txn)
             batch_txn_id = batch_result.startTransaction(txn)
-            if debug: logging.debug("Executing '%s' transaction" % txn)
+
+            if debug:
+                logging.debug("Executing '%s' transaction" % txn)
+
             try:
                 (val, retries) = self.driver.executeTransaction(txn, params)
             except KeyboardInterrupt:
@@ -75,27 +101,34 @@ class Executor:
                 print("Aborting some transaction with some error %s %s" % (txn, ex))
                 global_result.abortTransaction(global_txn_id)
                 batch_result.abortTransaction(batch_txn_id)
-                if self.stop_on_error: raise
+                if self.stop_on_error:
+                    raise
+                i += 1
                 continue
 
             if val is None:
                 global_result.abortTransaction(global_txn_id, retries)
                 batch_result.abortTransaction(batch_txn_id, retries)
+                i += 1
                 continue
 
             batch_result.stopTransaction(batch_txn_id, retries)
             global_result.stopTransaction(global_txn_id, retries)
 
-            if time.time() - start_batch > 1800: # every 30 minutes
+            # keep the existing periodic batch dump (every 30 minutes)
+            if time.time() - start_batch > 1800:
                 batch_result.stopBenchmark()
                 logging.info(batch_result.show())
                 batch_result = results.Results()
                 start_batch = batch_result.startBenchmark()
 
-        ## WHILE
+            i += 1
+
+        # finalize
         batch_result.stopBenchmark()
         global_result.stopBenchmark()
-        return (global_result)
+        return global_result
+
     ## DEF
 
     def doOne(self):

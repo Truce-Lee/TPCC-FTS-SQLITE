@@ -176,36 +176,79 @@ class Results:
 
         result_doc = {}
         for txn in sorted(self.txn_counters):
-            txn_time = self.txn_times[txn]
-            txn_cnt = self.txn_counters[txn]
-            min_latency = u"%5.2f" % (1000 * self.txn_mins[txn])
-            max_latency = u"%6.2f" % (1000 * self.txn_maxs[txn])
-            samples = len(self.latencies[txn])
-            lat = sorted(self.latencies[txn])
-            ip50 = u"%6.2f" % (1000* lat[int(samples/2)])
-            ip75 = u"%6.2f" % (1000*lat[int(samples/100.0*75)])
-            ip90 = u"%6.2f" % (1000*lat[int(samples/100.0*90)])
-            ip95 = u"%6.2f" % (1000*lat[int(samples/100.0*95)])
-            ip99 = u"%6.2f" % (1000*lat[int(samples/100.0*99)])
-            txn_aborts = self.txn_aborts[txn]
+            txn_time = self.txn_times.get(txn, 0.0)
+            txn_cnt  = self.txn_counters.get(txn, 0)
+
+            # 可能没有延迟样本：用 get(..., []) 避免 KeyError
+            lats = self.latencies.get(txn, [])
+            samples = len(lats)
+            lat = sorted(lats) if samples > 0 else []
+
+            def q(p: float) -> float:
+                """p in [0,1] -> quantile value in seconds; empty -> 0.0"""
+                if samples == 0:
+                    return 0.0
+                idx = int(samples * p)
+                if idx >= samples:
+                    idx = samples - 1
+                return lat[idx]
+
+            # min/max：优先用聚合字典，否则用 lat 的首尾，否则 0
+            min_sec = self.txn_mins.get(txn, lat[0] if samples else 0.0)
+            max_sec = self.txn_maxs.get(txn, lat[-1] if samples else 0.0)
+
+            min_latency = u"%.6f" % (1000 * min_sec)
+            max_latency = u"%.6f" % (1000 * max_sec)
+
+            ip50 = u"%.6f" % (1000 * q(0.50))
+            ip75 = u"%.6f" % (1000 * q(0.75))
+            ip90 = u"%.6f" % (1000 * q(0.90))
+            ip95 = u"%.6f" % (1000 * q(0.95))
+            ip99 = u"%.6f" % (1000 * q(0.99))
+
+            txn_aborts = self.txn_aborts.get(txn, 0)
             total_aborts += txn_aborts
-            txn_retries = self.txn_retries[txn]
+
+            txn_retries = self.txn_retries.get(txn, 0)
             total_retries += txn_retries
-            perc_cnt = u"%5.02f" % ((100.0*txn_cnt / total_cnt))
-            perc_time = u"%5.02f" % ((100.0*txn_time / total_time))
-            just_retries = [x for x in self.retries[txn] if x>0]
-            freq_dist = {str(k):v for k,v in dict(Counter(self.retries[txn])).items()}
-            ret += f % (txn, str(txn_cnt), u"%9.3f" % (txn_time), perc_cnt,
-                        str(len(just_retries))+","+str(sum(just_retries)),
-                        min_latency, ip50, ip75, ip90, ip95, ip99, max_latency, txn_aborts)
-            result_doc[txn] = {'latency':{'min':1000*self.txn_mins[txn], 'max':1000*self.txn_maxs[txn], 'p50':1000* lat[int(samples/2)],
-                                          'p75':1000*lat[int(samples/100.0*75)],'p90':1000*lat[int(samples/100.0*90)],
-                                          'p95':1000*lat[int(samples/100.0*95)],'p99':1000*lat[int(samples/100.0*99)]},
-                               'total':txn_cnt}
+
+            perc_cnt  = u"%5.02f" % ((100.0 * txn_cnt / total_cnt) if total_cnt else 0.0)
+            perc_time = u"%5.02f" % ((100.0 * txn_time / total_time) if total_time else 0.0)
+
+            # retries 也可能缺 key
+            rlist = self.retries.get(txn, [])
+            just_retries = [x for x in rlist if x > 0]
+            freq_dist = {str(k): v for k, v in dict(Counter(rlist)).items()}
+
+            ret += f % (
+                txn, str(txn_cnt), u"%9.3f" % (txn_time), perc_cnt,
+                str(len(just_retries)) + "," + str(sum(just_retries)),
+                min_latency, ip50, ip75, ip90, ip95, ip99, max_latency, txn_aborts
+            )
+
+            # result_doc 也要用 get/quantile，别再用 [txn]
+            result_doc[txn] = {
+                'latency': {
+                    'min': 1000 * min_sec,
+                    'max': 1000 * max_sec,
+                    'p50': 1000 * q(0.50),
+                    'p75': 1000 * q(0.75),
+                    'p90': 1000 * q(0.90),
+                    'p95': 1000 * q(0.95),
+                    'p99': 1000 * q(0.99),
+                },
+                'total': txn_cnt
+            }
+
             if just_retries:
-                result_doc[txn]['retries']={'retries_ops':freq_dist, 'retries_txn_total':total_retries, 'retries_total_ops':len(just_retries)}
+                result_doc[txn]['retries'] = {
+                    'retries_ops': freq_dist,
+                    'retries_txn_total': total_retries,
+                    'retries_total_ops': len(just_retries)
+                }
 
         print(self.txn_counters)
+
         txn_new_order = self.txn_counters.get('NEW_ORDER', 0)
         ret += "\n" + line # ("-"*total_width)
         #total_rate = "%.02f txn/s" % ((total_cnt / total_time))

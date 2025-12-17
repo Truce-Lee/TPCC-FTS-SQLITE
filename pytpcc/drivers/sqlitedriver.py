@@ -34,11 +34,15 @@ from __future__ import with_statement
 import os
 import sqlite3
 import logging
-import commands
+try:
+    import commands  # Py2
+except ImportError:
+    import subprocess as commands  # Py3: provides getoutput/getstatusoutput
+
 from pprint import pprint,pformat
 
 import constants
-from abstractdriver import *
+from .abstractdriver import *
 
 TXN_QUERIES = {
     "DELIVERY": {
@@ -103,7 +107,11 @@ TXN_QUERIES = {
 ## ==============================================
 class SqliteDriver(AbstractDriver):
     DEFAULT_CONFIG = {
-        "database": ("The path to the SQLite database", "/tmp/tpcc.db" ),
+        "database": ("The path to the SQLite database", "E:/gitclone/py-tpcc-ml/tpcc.db" ),
+        "fts_enable": True,
+        "fts_prob": 0.10,
+        "fts_limit": 10,
+
     }
     
     def __init__(self, ddl):
@@ -141,6 +149,13 @@ class SqliteDriver(AbstractDriver):
             
         self.conn = sqlite3.connect(self.database)
         self.cursor = self.conn.cursor()
+
+        # normalize types (read from config to avoid missing attributes)
+        self.fts_enable = str(config.get("fts_enable", False)).lower() in ("1", "true", "yes", "on")
+        self.fts_prob = float(config.get("fts_prob", 0.10))
+        self.fts_limit = int(config.get("fts_limit", 10))
+
+
     
     ## ----------------------------------------------
     ## loadTuples
@@ -154,6 +169,20 @@ class SqliteDriver(AbstractDriver):
         
         logging.debug("Loaded %d tuples for tableName %s" % (len(tuples), tableName))
         return
+    def _init_fts(self):
+        if not getattr(self, "fts_enable", False):
+            return
+
+        cur = self.conn.cursor()
+
+        # rebuild to avoid duplicates
+        cur.execute("DROP TABLE IF EXISTS item_fts")
+        cur.execute("CREATE VIRTUAL TABLE item_fts USING fts5(i_name, i_data)")
+        cur.execute("""
+            INSERT INTO item_fts(rowid, i_name, i_data)
+            SELECT i_id, i_name, i_data FROM item
+        """)
+        self.conn.commit()
 
     ## ----------------------------------------------
     ## loadFinish
@@ -161,6 +190,60 @@ class SqliteDriver(AbstractDriver):
     def loadFinish(self):
         logging.info("Commiting changes to database")
         self.conn.commit()
+        self._init_fts()
+
+    def _maybe_fts(self):
+        if not getattr(self, "fts_enable", False):
+            return
+
+        import random
+        if random.random() >= self.fts_prob:
+            return
+
+        cur = self.conn.cursor()
+
+        # pick a term that is likely to exist
+        row = cur.execute(
+            "SELECT i_name FROM item WHERE i_id=?",
+            (random.randint(1, 100000),)
+        ).fetchone()
+        if not row:
+            return
+
+        term = row[0].replace('"', '""')
+        q = f"\"{term}\""  # phrase query
+        cur.execute(
+            "SELECT rowid FROM item_fts WHERE item_fts MATCH ? LIMIT ?",
+            (q, self.fts_limit)
+        ).fetchall()
+
+
+    def executeTransaction(self, txn, params):
+        """Execute a transaction and ALWAYS return (val, retries)."""
+
+        if constants.TransactionTypes.DELIVERY == txn:
+            result = self.doDelivery(params)
+        elif constants.TransactionTypes.NEW_ORDER == txn:
+            result = self.doNewOrder(params)
+            self._maybe_fts()
+        elif constants.TransactionTypes.ORDER_STATUS == txn:
+            result = self.doOrderStatus(params)
+        elif constants.TransactionTypes.PAYMENT == txn:
+            result = self.doPayment(params)
+        elif constants.TransactionTypes.STOCK_LEVEL == txn:
+            result = self.doStockLevel(params)
+        else:
+            raise AssertionError("Unexpected TransactionType: %s" % txn)
+
+        # Normalize return shape for executor.py: (val, retries)
+        if isinstance(result, (tuple, list)):
+            if len(result) == 2:
+                return result[0], result[1]
+            # some txn functions may return more than 2 values -> treat as success, no retry
+            return 1, 0
+
+        return result, 0
+
 
     ## ----------------------------------------------
     ## doDelivery
@@ -237,9 +320,10 @@ class SqliteDriver(AbstractDriver):
         ## TPCC defines 1% of neworder gives a wrong itemid, causing rollback.
         ## Note that this will happen with 1% of transactions on purpose.
         for item in items:
-            if len(item) == 0:
-                ## TODO Abort here!
-                return
+            if item is None:          # fetchone() not found
+                self.conn.rollback()
+                return 0
+
         ## FOR
         
         ## ----------------
@@ -359,7 +443,7 @@ class SqliteDriver(AbstractDriver):
             all_customers = self.cursor.fetchall()
             assert len(all_customers) > 0
             namecnt = len(all_customers)
-            index = (namecnt-1)/2
+            index = (namecnt-1)//2
             customer = all_customers[index]
             c_id = customer[0]
         assert len(customer) > 0
@@ -400,7 +484,7 @@ class SqliteDriver(AbstractDriver):
             all_customers = self.cursor.fetchall()
             assert len(all_customers) > 0
             namecnt = len(all_customers)
-            index = (namecnt-1)/2
+            index = (namecnt-1)//2
             customer = all_customers[index]
             c_id = customer[0]
         assert len(customer) > 0
